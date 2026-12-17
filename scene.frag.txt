@@ -1,0 +1,279 @@
+// Nocturne: procedural 3D night-lake scene.
+// Written in legacy GLSL; JUCE translates it to GLSL 1.50 at runtime.
+varying vec2 vUV;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec4  uEn;     // fog, ice, gate, link  (smoothed on/off)
+uniform vec4  uFogP;   // density, sunrays, stillness, -
+uniform vec4  uIceP;   // thickness, moon, crack, flash seed
+uniform vec4  uGateP;  // open (audio driven), choir, ascend, -
+uniform vec4  uAud;    // level, bass, high, crack flash
+
+float hash11 (float p)
+{
+    p = fract (p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract (p);
+}
+
+float hash21 (vec2 p)
+{
+    vec3 p3 = fract (vec3 (p.xyx) * 0.1031);
+    p3 += dot (p3, p3.yzx + 33.33);
+    return fract ((p3.x + p3.y) * p3.z);
+}
+
+vec2 hash22 (vec2 p)
+{
+    vec3 p3 = fract (vec3 (p.xyx) * vec3 (0.1031, 0.1030, 0.0973));
+    p3 += dot (p3, p3.yzx + 33.33);
+    return fract ((p3.xx + p3.yz) * p3.zy);
+}
+
+float vnoise (vec2 p)
+{
+    vec2 i = floor (p);
+    vec2 f = fract (p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21 (i);
+    float b = hash21 (i + vec2 (1.0, 0.0));
+    float c = hash21 (i + vec2 (0.0, 1.0));
+    float d = hash21 (i + vec2 (1.0, 1.0));
+    return mix (mix (a, b, f.x), mix (c, d, f.x), f.y);
+}
+
+float fbm (vec2 p)
+{
+    float s = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++)
+    {
+        s += a * vnoise (p);
+        p = p * 2.03 + 17.0;
+        a *= 0.5;
+    }
+    return s;
+}
+
+// distance to the nearest cell edge of a voronoi pattern (0 on the cracks)
+float cracks (vec2 p)
+{
+    vec2 g = floor (p);
+    vec2 f = fract (p);
+    float d1 = 8.0;
+    float d2 = 8.0;
+    for (int j = -1; j <= 1; j++)
+    {
+        for (int i = -1; i <= 1; i++)
+        {
+            vec2 o = vec2 (float (i), float (j));
+            vec2 r = o + hash22 (g + o) - f;
+            float d = dot (r, r);
+            if (d < d1) { d2 = d1; d1 = d; }
+            else if (d < d2) { d2 = d; }
+        }
+    }
+    return sqrt (d2) - sqrt (d1);
+}
+
+vec3 moonDir() { return normalize (vec3 (-0.45, 0.42, 1.0)); }
+vec3 gateDir() { return normalize (vec3 (0.12, 0.30, 1.0)); }
+
+float stars (vec3 rd)
+{
+    vec2 su = vec2 (atan (rd.x, rd.z), asin (clamp (rd.y, -1.0, 1.0))) * 110.0;
+    vec2 cell = floor (su);
+    vec2 fr = fract (su) - 0.5;
+    float rnd = hash21 (cell);
+    vec2 o = (hash22 (cell + 3.7) - 0.5) * 0.6;
+    float s = step (0.982, rnd) * (1.0 - smoothstep (0.0, 0.28, length (fr - o)));
+    return s * (0.6 + 0.4 * sin (uTime * 2.0 + rnd * 80.0));
+}
+
+// Heavenly Gate: a vertical door of light hanging above the lake
+vec3 portalColor (vec3 rd)
+{
+    float g = clamp (uGateP.x, 0.0, 1.0) * uEn.z;
+    float closedVis = uEn.z;
+    vec3 gd = gateDir();
+    if (rd.z <= 0.05 || closedVis < 0.001)
+        return vec3 (0.0);
+
+    vec2 q = rd.xy / rd.z - gd.xy / gd.z;
+    float r = length (vec2 (q.x * 1.7, q.y));
+    float R = 0.03 + 0.26 * g;
+
+    float ring = exp (-abs (r - R) * (70.0 - 40.0 * g)) * g * 1.4;
+    float core = (1.0 - smoothstep (R * 0.15, R, r)) * g;
+    float slit = exp (-abs (q.x) * 220.0) * (1.0 - smoothstep (0.0, 0.16, abs (q.y)))
+               * (1.0 - g) * closedVis * (0.35 + 0.15 * sin (uTime * 1.3));
+    float beam = exp (-abs (q.x) * (16.0 - 10.0 * g)) * smoothstep (-0.02, 0.35, q.y)
+               * (1.0 - smoothstep (0.35, 1.6, q.y)) * g * g;
+    float rings = (0.5 + 0.5 * sin (r * 80.0 - uTime * 2.5)) * exp (-r * 6.0) * uGateP.y * g;
+    float swirl = 0.5 + 0.5 * sin (atan (q.y, q.x * 1.7) * 6.0 + uTime * 1.2 + r * 30.0);
+
+    vec3 warm  = vec3 (1.0, 0.84, 0.56);
+    vec3 white = vec3 (1.0, 0.97, 0.90);
+    float iceBoost = 1.0 + 0.3 * uEn.w * uEn.y * uIceP.x;   // Link: ice amplifies the gate
+    return (warm * (ring * (0.6 + 0.8 * g) + slit * 0.9 + beam * 0.9 + rings * 0.5)
+          + white * core * (1.2 + 0.4 * swirl)) * iceBoost;
+}
+
+vec3 skyColor (vec3 rd)
+{
+    float h = clamp (rd.y, 0.0, 1.0);
+    vec3 col = mix (vec3 (0.075, 0.095, 0.19), vec3 (0.008, 0.014, 0.04), pow (h, 0.45));
+    col += vec3 (0.05, 0.075, 0.13) * exp (-h * 10.0);
+    col += vec3 (0.75, 0.85, 1.0) * stars (rd) * smoothstep (0.02, 0.25, rd.y);
+
+    float cm = max (dot (rd, moonDir()), 0.0);
+    float moonB = 0.75 + 0.5 * mix (0.5, uIceP.y, uEn.y);
+    float disc = smoothstep (0.9983, 0.9986, cm);
+    float tex = 0.85 + 0.15 * vnoise (rd.xy * 90.0);
+    col += vec3 (0.93, 0.96, 1.0) * disc * tex * moonB;
+    col += vec3 (0.40, 0.55, 0.90) * (pow (cm, 260.0) * 0.8 + pow (cm, 30.0) * 0.12) * moonB;
+
+    col += portalColor (rd);
+    return col;
+}
+
+void main()
+{
+    vec2 uv = vUV;
+    float aspect = uRes.x / max (uRes.y, 1.0);
+    vec2 p = vec2 (uv.x * aspect, uv.y);
+
+    float level = uAud.x;
+    float bass  = uAud.y;
+    float high  = uAud.z;
+    float flash = uAud.w;
+    float gOpen = clamp (uGateP.x, 0.0, 1.0) * uEn.z;
+    float link  = uEn.w;
+    float st    = uFogP.z;
+    float ice   = uEn.y;
+
+    // bass makes the fog thicker
+    float dens = clamp (uFogP.x * uEn.x * (1.0 + 0.7 * bass), 0.0, 1.0);
+
+    vec3 gateTint = vec3 (1.0, 0.82, 0.55);
+
+    // camera
+    vec3 ro = vec3 (0.0, 1.1, 0.0);
+    float sway = 0.03 * sin (uTime * 0.17);
+    vec3 rd = normalize (vec3 (p.x * 0.9 + sway, p.y * 0.9 + 0.01 * sin (uTime * 0.23), 1.5));
+
+    vec3 col;
+
+    if (rd.y < -0.002)
+    {
+        // ---------------- water / ice surface ----------------
+        float t = -ro.y / rd.y;
+        float tf = min (t, 110.0);
+        vec2 xz = (ro + rd * t).xz;
+
+        float thick = uIceP.x;
+        float amp = (0.05 + 0.10 * level) * (1.0 - 0.9 * ice);
+        vec2 w1 = vec2 (sin (xz.x * 1.7 + uTime * 0.8) + sin (xz.y * 2.3 - uTime * 0.6),
+                        sin (xz.x * 2.9 - uTime * 0.5) + sin (xz.y * 1.3 + uTime * 0.7));
+        vec2 w2 = vec2 (fbm (xz * 1.4 + uTime * 0.15), fbm (xz * 1.4 + 31.0 - uTime * 0.12)) - 0.5;
+        vec3 n = normalize (vec3 (w1.x * amp * 0.5 + w2.x * amp * 2.0, 1.0,
+                                  w1.y * amp * 0.5 + w2.y * amp * 2.0));
+        n = normalize (mix (n, vec3 (0.0, 1.0, 0.0), clamp (t * 0.03, 0.0, 1.0)));
+
+        vec3 rr = reflect (rd, n);
+        rr.y = abs (rr.y);
+        float fres = 0.04 + 0.96 * pow (1.0 - clamp (dot (n, -rd), 0.0, 1.0), 5.0);
+        vec3 refl = skyColor (rr);
+        vec3 water = mix (vec3 (0.010, 0.028, 0.055), refl, clamp (fres * 1.25, 0.0, 1.0));
+
+        // ice
+        float frost = fbm (xz * 2.5);
+        vec3 iceBase = mix (vec3 (0.045, 0.10, 0.16), vec3 (0.18, 0.27, 0.35), thick);
+        float rf = mix (0.55, 0.22, thick) * clamp (fres * 1.6 + 0.25, 0.0, 1.0);
+        vec3 iceCol = iceBase * (0.65 + 0.7 * frost) + refl * rf;
+
+        float farFade = 1.0 - smoothstep (10.0, 32.0, t);
+        float e = cracks (xz * 0.55);
+        float line = (1.0 - smoothstep (0.0, 0.05, e)) * farFade;
+        vec2 origin = vec2 ((hash11 (uIceP.w * 37.1) - 0.5) * 12.0, 4.0 + 8.0 * hash11 (uIceP.w * 53.3));
+        float reach = (1.0 - flash) * 16.0;
+        float lit = (1.0 - smoothstep (reach - 4.0, reach, length (xz - origin))) * flash;
+        vec3 crackCol = vec3 (0.55, 0.85, 1.0);
+        iceCol += crackCol * line * (0.05 + 0.18 * uIceP.z + 2.4 * lit);
+
+        vec2 sc = floor (xz * 8.0);
+        float sp = pow (hash21 (sc), 36.0)
+                 * (0.5 + 0.5 * sin (uTime * 3.0 + hash21 (sc + 5.0) * 40.0)) * farFade;
+        iceCol += vec3 (0.8, 0.9, 1.0) * sp * 4.0 * uIceP.y;
+
+        vec3 surf = mix (water, iceCol, ice);
+
+        // fog over the surface
+        float f = 1.0 - exp (-dens * 0.07 * tf);
+        float fn = fbm (xz * 0.16 + vec2 (uTime * 0.03 * (1.0 - st), 0.0));
+        f *= mix (clamp (0.55 + 0.9 * fn, 0.0, 1.3), 1.0, smoothstep (30.0, 110.0, tf));
+        f *= 1.0 + (1.0 - st) * 0.2 * sin (uTime * 0.8);
+        f = clamp (f, 0.0, 1.0);
+
+        vec3 fogCol = vec3 (0.075, 0.105, 0.17)
+                    + vec3 (0.22, 0.30, 0.42) * pow (max (dot (rd, moonDir()), 0.0), 4.0)
+                    + gateTint * gOpen * link * 0.9;    // Link: the gate lights the fog
+        col = mix (surf, fogCol, f);
+    }
+    else
+    {
+        // ---------------- sky ----------------
+        col = skyColor (rd);
+        vec3 fogCol = vec3 (0.075, 0.105, 0.17)
+                    + vec3 (0.22, 0.30, 0.42) * pow (max (dot (rd, moonDir()), 0.0), 4.0)
+                    + gateTint * gOpen * link * 0.9;
+        float fh = 1.0 - exp (-dens * 7.7);
+        float f = fh * exp (-max (rd.y, 0.0) * (3.0 + 12.0 * (1.0 - dens)));
+        col = mix (col, fogCol, f);
+    }
+
+    // ---------------- sunrays through the fog ----------------
+    vec3 md = moonDir();
+    vec2 mpos = md.xy / md.z * (1.5 / 0.9);
+    vec3 gd = gateDir();
+    vec2 gpos = gd.xy / gd.z * (1.5 / 0.9);
+
+    if (uEn.x > 0.001)
+    {
+        vec2 d = p - mpos;
+        float r = length (d);
+        float ang = atan (d.y, d.x);
+        float drift = uTime * 0.06 * (1.0 - st);
+        float rays = pow (0.5 + 0.5 * sin (ang * 11.0 + drift + 2.0 * vnoise (vec2 (ang * 2.0, uTime * 0.07))), 3.0);
+        rays *= 0.55 + 0.45 * sin (ang * 29.0 - drift * 1.7);
+        float amount = uFogP.y * uEn.x * (0.25 + 1.5 * high) * (0.35 + dens);
+        col += vec3 (0.55, 0.72, 1.0) * rays * exp (-r * 0.8) * amount * 0.5;
+    }
+
+    // ---------------- ascending motes (Ascend) ----------------
+    float asc = uGateP.z * uEn.z;
+    if (asc > 0.001)
+    {
+        vec2 gp = p * 7.0 + vec2 (0.0, -uTime * (0.25 + 0.9 * asc));
+        vec2 cell = floor (gp);
+        vec2 off = hash22 (cell);
+        vec2 fr = fract (gp) - off;
+        float pt = (1.0 - smoothstep (0.0, 0.12, length (fr))) * step (0.55, hash21 (cell + 7.0));
+        float cx = exp (-abs (p.x - gpos.x) * 1.4);
+        float tw = 0.6 + 0.4 * sin (uTime * 3.0 + hash21 (cell) * 30.0);
+        col += vec3 (1.0, 0.9, 0.65) * pt * cx * asc * (0.3 + 0.9 * gOpen) * tw;
+    }
+
+    // the open gate floods the whole scene with light
+    col += gateTint * gOpen * gOpen * 0.22 * (1.0 - 0.35 * abs (uv.x));
+
+    // bass pulse, vignette, tone mapping, dither
+    col *= 1.0 + 0.08 * bass;
+    col *= 1.0 - 0.30 * dot (uv, uv) * 0.5;
+    col = 1.0 - exp (-col * 1.4);
+    col += (hash21 (gl_FragCoord.xy + uTime) - 0.5) / 255.0;
+
+    gl_FragColor = vec4 (col, 1.0);
+}
